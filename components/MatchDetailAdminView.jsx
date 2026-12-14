@@ -25,6 +25,7 @@ import io from "socket.io-client";
 import { getApiUrl, isServerlessBackend } from "@/lib/apiConfig";
 import { formatTossBannerText } from "@/lib/tossFormat";
 import { isTestMatchFormat, getDefaultTiedMatchMarket, deriveComplementaryBookmakerOdds } from "@/lib/matchFormat";
+import { unlockBallAudio, preloadCommentaryAudio, speakBallCommentary, resolveBallDisplay, getBallEventToneClass, consumeBallCommentaryEvent, resetMatchCommentaryState, parseOversToBalls } from "@/lib/ballCommentary";
 
 export default function MatchDetailAdminView({
   role = "admin",
@@ -52,7 +53,12 @@ export default function MatchDetailAdminView({
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState(null);
   const [userSession, setUserSession] = useState(null);
-  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [soundEnabled, setSoundEnabled] = useState(() => {
+    if (typeof window === "undefined") return true;
+    return localStorage.getItem("bpx_ball_voice_enabled") !== "false";
+  });
+  const adminPrevScoreSnapRef = useRef(null);
+  const adminLastSpokenBallKeyRef = useRef(null);
   const [isMatchedBetsOpen, setIsMatchedBetsOpen] = useState(true);
   const [isOpenBetsOpen, setIsOpenBetsOpen] = useState(true);
   const [isFullBetListOpen, setIsFullBetListOpen] = useState(false);
@@ -423,11 +429,65 @@ export default function MatchDetailAdminView({
             batsmen: data.batsmen ?? prev?.score?.batsmen,
             bowler: data.bowler ?? prev?.score?.bowler,
             lastBall: data.lastBall ?? prev?.score?.lastBall,
+            lastBallEvent: data.lastBallEvent ?? prev?.score?.lastBallEvent,
+            lastBallKey: data.lastBallKey ?? prev?.score?.lastBallKey,
+            lastBallSpeakText: data.lastBallSpeakText ?? prev?.score?.lastBallSpeakText,
+            lastBallAudioClip: data.lastBallAudioClip ?? prev?.score?.lastBallAudioClip,
             periods: data.periods ?? prev?.score?.periods,
             lastUpdated: new Date()
           }
         }));
       }
+    };
+
+    const handleBallEventUpdate = (data) => {
+      if (!isSameMatch(data?.matchId, matchId) && !isSameMatch(data?.altMatchId, matchId)) return;
+      if (data.event === 'BALL CHALOO!!') {
+        setMatchData((prev) => {
+          if (!prev || prev.status === 'completed' || prev.winner) return prev;
+          return {
+            ...prev,
+            bookmakerMarketStatus: 'SUSPENDED',
+            score: {
+              ...(prev.score || {}),
+              overs: data.overs ?? prev.score?.overs,
+              innings: data.innings ?? prev.score?.innings,
+              lastUpdated: new Date(),
+            },
+          };
+        });
+        return;
+      }
+      setMatchData((prev) => {
+        if (!prev) return prev;
+        const pScore = prev.score || {};
+        const pInn = Number(pScore.innings) || 1;
+        const dInn = Number(data.innings) || pInn;
+        if (dInn < pInn) return prev;
+        if (dInn === pInn && data.overs && pScore.overs && parseOversToBalls(data.overs) < parseOversToBalls(pScore.overs)) {
+          return prev;
+        }
+        return {
+          ...prev,
+          score: {
+            ...pScore,
+            teamA_runs: data.teamA_runs ?? pScore.teamA_runs,
+            teamB_runs: data.teamB_runs ?? pScore.teamB_runs,
+            teamA_wickets: data.teamA_wickets ?? pScore.teamA_wickets,
+            teamB_wickets: data.teamB_wickets ?? pScore.teamB_wickets,
+            overs: data.overs ?? pScore.overs,
+            wickets: data.wickets ?? pScore.wickets,
+            thisOver: Array.isArray(data.thisOver) && data.thisOver.length > 0 ? data.thisOver : pScore.thisOver,
+            lastBall: data.lastBall ?? pScore.lastBall,
+            lastBallEvent: data.event ?? pScore.lastBallEvent,
+            lastBallKey: data.ballKey ?? pScore.lastBallKey,
+            lastBallSpeakText: data.speakText ?? pScore.lastBallSpeakText,
+            lastBallAudioClip: data.audioClip ?? pScore.lastBallAudioClip,
+            innings: data.innings ?? pScore.innings,
+            lastUpdated: new Date(),
+          },
+        };
+      });
     };
 
     socket.on("market_odds_update", handleMarketOddsUpdate);
@@ -441,6 +501,7 @@ export default function MatchDetailAdminView({
     socket.on("tied_match_market_update", handleTiedMatchUpdate);
     socket.on("betfair_fancy_market_update", handleBetfairFancyUpdate);
     socket.on("live_score_update", handleScoreUpdate);
+    socket.on("ball_event_update", handleBallEventUpdate);
     socket.on("match_updated", handleMatchUpdate);
     socket.on("bet_placed", () => fetchAllData(true));
     socket.on("bet_settled", () => fetchAllData(true));
@@ -459,6 +520,7 @@ export default function MatchDetailAdminView({
       socket.off("tied_match_market_update", handleTiedMatchUpdate);
       socket.off("betfair_fancy_market_update", handleBetfairFancyUpdate);
       socket.off("live_score_update", handleScoreUpdate);
+      socket.off("ball_event_update", handleBallEventUpdate);
       socket.off("match_updated", handleMatchUpdate);
       socket.disconnect();
     };
@@ -1150,6 +1212,87 @@ export default function MatchDetailAdminView({
   // - Live notification banner always shows during its countdown
   const isTossVisible = (!isTossExpired && !tossAutoRemoved) || Boolean(tossLiveNotification);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const apiBase = getApiUrl();
+    preloadCommentaryAudio(apiBase);
+    const unlock = () => unlockBallAudio(apiBase);
+    window.addEventListener("pointerdown", unlock, { passive: true, once: true });
+    window.addEventListener("keydown", unlock, { passive: true, once: true });
+    return () => {
+      window.removeEventListener("pointerdown", unlock);
+      window.removeEventListener("keydown", unlock);
+    };
+  }, []);
+
+  useEffect(() => {
+    adminLastSpokenBallKeyRef.current = null;
+    adminPrevScoreSnapRef.current = null;
+    resetMatchCommentaryState(matchId);
+  }, [matchId]);
+
+  const adminBallDisplay = useMemo(
+    () => resolveBallDisplay(matchData, adminPrevScoreSnapRef.current),
+    [matchData]
+  );
+
+  useEffect(() => {
+    if (!matchData?.score) return;
+    const sc = matchData.score;
+    const isTeamB = sc.battingTeam === "teamB" || (Number(sc.target) > 0 && !sc.battingTeam);
+    const runsStr = isTeamB ? sc.teamB_runs : sc.teamA_runs;
+    const curRuns = parseInt(String(runsStr || "0").split(/[\/&]/).pop().trim(), 10) || 0;
+    const curWkts = Number(isTeamB ? (sc.teamB_wickets ?? sc.wickets ?? 0) : (sc.teamA_wickets ?? sc.wickets ?? 0)) || 0;
+    adminPrevScoreSnapRef.current = {
+      runs: curRuns,
+      wickets: curWkts,
+      overs: String(sc.overs || "0"),
+      innings: Number(sc.innings) || 1,
+    };
+  }, [
+    matchData?.score?.teamA_runs,
+    matchData?.score?.teamB_runs,
+    matchData?.score?.wickets,
+    matchData?.score?.overs,
+    matchData?.score?.innings,
+    matchData?.score?.battingTeam,
+  ]);
+
+  useEffect(() => {
+    if (!matchId || !adminBallDisplay.ballKey || !adminBallDisplay.speakText) return;
+    if (!consumeBallCommentaryEvent(matchId, adminBallDisplay)) return;
+    adminLastSpokenBallKeyRef.current = adminBallDisplay.ballKey;
+    if (soundEnabled) {
+      speakBallCommentary(adminBallDisplay.speakText, adminBallDisplay.tone, {
+        audioClip: adminBallDisplay.audioClip,
+        apiBaseUrl: getApiUrl(),
+      });
+    }
+  }, [matchId, adminBallDisplay, soundEnabled]);
+
+  const handleToggleAdminSound = useCallback(() => {
+    const apiBase = getApiUrl();
+    unlockBallAudio(apiBase);
+    setSoundEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("bpx_ball_voice_enabled", String(next));
+      } catch {}
+      if (next) {
+        const msg = adminBallDisplay.speakText || "Commentary on";
+        speakBallCommentary(msg, adminBallDisplay.tone || "runs", {
+          audioClip: adminBallDisplay.audioClip || "commentary-on",
+          apiBaseUrl: apiBase,
+        });
+      } else if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {}
+      }
+      return next;
+    });
+  }, [adminBallDisplay.speakText, adminBallDisplay.tone]);
+
   // ── Available Tabs ────────────────────────────────────────────────────────
   const availableTabs = [
     "ALL",
@@ -1806,13 +1949,19 @@ export default function MatchDetailAdminView({
                     </span>
                   )}
                 </div>
-                <button
-                  onClick={() => setSoundEnabled((prev) => !prev)}
-                  className="text-white/90 hover:text-white transition-colors cursor-pointer p-0.5"
-                  title={soundEnabled ? "Mute commentary" : "Unmute commentary"}
-                >
-                  {soundEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
-                </button>
+                <div className="flex items-center gap-2">
+                  <span className={`text-[11px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-black/25 ${getBallEventToneClass(adminBallDisplay.tone)}`}>
+                    {adminBallDisplay.label}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleToggleAdminSound}
+                    className="text-white/90 hover:text-white transition-colors cursor-pointer p-0.5"
+                    title={soundEnabled ? "Mute commentary" : "Unmute commentary"}
+                  >
+                    {soundEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
+                  </button>
+                </div>
               </div>
 
               {/* Scorecard Body */}

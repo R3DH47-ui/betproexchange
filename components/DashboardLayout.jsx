@@ -401,6 +401,9 @@ export default function DashboardLayout({ children }) {
                     batsmen: data.batsmen ?? m.score?.batsmen,
                     bowler: data.bowler ?? m.score?.bowler,
                     lastBall: data.lastBall ?? m.score?.lastBall,
+                    lastBallEvent: data.lastBallEvent ?? m.score?.lastBallEvent,
+                    lastBallKey: data.lastBallKey ?? m.score?.lastBallKey,
+                    lastBallSpeakText: data.lastBallSpeakText ?? m.score?.lastBallSpeakText,
                     periods: data.periods ?? m.score?.periods,
                     lastUpdated: new Date()
                 };

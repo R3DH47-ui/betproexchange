@@ -1,9 +1,10 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from "react";
-import { Info, Tv, Clock, Trophy, Users, ShieldCheck, ChevronDown, CheckCircle2, Lock, X, Volume2, ArrowLeft } from "lucide-react";
+import { Info, Tv, Clock, Trophy, Users, ShieldCheck, ChevronDown, CheckCircle2, Lock, X, Volume2, VolumeX, ArrowLeft } from "lucide-react";
 import { useDashboard } from "./DashboardLayout";
 import { getApiUrl } from "../lib/apiConfig";
 import { formatTossBannerText } from "../lib/tossFormat";
 import { isTestMatchFormat, getDefaultTiedMatchMarket, deriveComplementaryBookmakerOdds } from "../lib/matchFormat";
+import { unlockBallAudio, preloadCommentaryAudio, speakBallCommentary, resolveBallDisplay, getBallEventToneClass, consumeBallCommentaryEvent, resetMatchCommentaryState, parseOversToBalls } from "../lib/ballCommentary";
 import BroadcastScorecard from "./BroadcastScorecard";
 
 export default function MatchDetail({ matchId, onSelectOutcome }) {
@@ -19,6 +20,13 @@ export default function MatchDetail({ matchId, onSelectOutcome }) {
 
   // Score staleness tracker — seconds since last score update (displayed in live strip)
   const [scoreAgeSec, setScoreAgeSec] = useState(0);
+  const [soundEnabled, setSoundEnabled] = useState(() => {
+    if (typeof window === "undefined") return true;
+    return localStorage.getItem("bpx_ball_voice_enabled") !== "false";
+  });
+  const [ballEventFlash, setBallEventFlash] = useState(false);
+  const prevScoreSnapRef = useRef(null);
+  const lastSpokenBallKeyRef = useRef(null);
 
   // Auto-remove settled toss market from UI (20 minutes after result declaration)
   const TOSS_HIDE_DELAY_MS = 20 * 60 * 1000; // 20 minutes
@@ -432,6 +440,25 @@ export default function MatchDetail({ matchId, onSelectOutcome }) {
               (prevUpdatedMs > 0 && restUpdatedMs > 0 && restUpdatedMs < prevUpdatedMs)
             );
             const socketScoreNewer = prev && lastSocketScoreAtRef.current > requestStartedAt;
+            const scoreTuple = (s) => {
+              if (!s) return [1, 0, 0, 0];
+              const inn = Number(s.innings) || 1;
+              const balls = parseOversToBalls(s.overs);
+              const isB = s.battingTeam === "teamB" || (Number(s.target) > 0 && !s.battingTeam);
+              const rStr = isB ? s.teamB_runs : s.teamA_runs;
+              const r = parseInt(String(rStr || "0").split(/[\/&]/).pop().trim(), 10) || 0;
+              const w = Number(isB ? (s.teamB_wickets ?? s.wickets ?? 0) : (s.teamA_wickets ?? s.wickets ?? 0)) || 0;
+              return [inn, balls, r, w];
+            };
+            const [pInn, pBalls, pR, pW] = scoreTuple(prev?.score);
+            const [nInn, nBalls, nR, nW] = scoreTuple(data?.score);
+            const prevScoreAhead = Boolean(
+              prev?.score && (
+                pInn > nInn ||
+                (pInn === nInn && (pBalls > nBalls || pR > nR || pW > nW)) ||
+                (pInn === nInn && pBalls === nBalls && pR === nR && pW === nW && Array.isArray(prev.score.thisOver) && prev.score.thisOver.length > (Array.isArray(data?.score?.thisOver) ? data.score.thisOver.length : 0))
+              )
+            );
             return {
               ...(prev || {}),
               ...data,
@@ -453,7 +480,7 @@ export default function MatchDetail({ matchId, onSelectOutcome }) {
               bookmakerBackDraw: socketOddsNewer ? (prev?.bookmakerBackDraw ?? data.bookmakerBackDraw) : (data.bookmakerBackDraw ?? prev?.bookmakerBackDraw),
               bookmakerLayDraw: socketOddsNewer ? (prev?.bookmakerLayDraw ?? data.bookmakerLayDraw) : (data.bookmakerLayDraw ?? prev?.bookmakerLayDraw),
               lastUpdated: socketOddsNewer ? (prev?.lastUpdated || data.lastUpdated) : (data.lastUpdated || prev?.lastUpdated),
-              score: socketScoreNewer
+              score: (socketScoreNewer || prevScoreAhead)
                 ? { ...(data.score || {}), ...(prev?.score || {}) }
                 : { ...(prev?.score || {}), ...(data.score || {}) },
             };
@@ -569,11 +596,65 @@ export default function MatchDetail({ matchId, onSelectOutcome }) {
             batsmen: data.batsmen ?? prev?.score?.batsmen,
             bowler: data.bowler ?? prev?.score?.bowler,
             lastBall: data.lastBall ?? prev?.score?.lastBall,
+            lastBallEvent: data.lastBallEvent ?? prev?.score?.lastBallEvent,
+            lastBallKey: data.lastBallKey ?? prev?.score?.lastBallKey,
+            lastBallSpeakText: data.lastBallSpeakText ?? prev?.score?.lastBallSpeakText,
+            lastBallAudioClip: data.lastBallAudioClip ?? prev?.score?.lastBallAudioClip,
             periods: data.periods ?? prev?.score?.periods,
             lastUpdated: new Date()
           }
         }));
       }
+    };
+
+    const handleBallEventUpdate = (data) => {
+      if (!isSameMatch(data?.matchId, matchId) && !isSameMatch(data?.altMatchId, matchId)) return;
+      if (data.event === 'BALL CHALOO!!') {
+        setFetchedMatch((prev) => {
+          if (!prev || prev.status === 'completed' || prev.winner) return prev;
+          return {
+            ...prev,
+            bookmakerMarketStatus: 'SUSPENDED',
+            score: {
+              ...(prev.score || {}),
+              overs: data.overs ?? prev.score?.overs,
+              innings: data.innings ?? prev.score?.innings,
+              lastUpdated: new Date(),
+            },
+          };
+        });
+        return;
+      }
+      setFetchedMatch((prev) => {
+        if (!prev) return prev;
+        const pScore = prev.score || {};
+        const pInn = Number(pScore.innings) || 1;
+        const dInn = Number(data.innings) || pInn;
+        if (dInn < pInn) return prev;
+        if (dInn === pInn && data.overs && pScore.overs && parseOversToBalls(data.overs) < parseOversToBalls(pScore.overs)) {
+          return prev;
+        }
+        return {
+          ...prev,
+          score: {
+            ...pScore,
+            teamA_runs: data.teamA_runs ?? pScore.teamA_runs,
+            teamB_runs: data.teamB_runs ?? pScore.teamB_runs,
+            teamA_wickets: data.teamA_wickets ?? pScore.teamA_wickets,
+            teamB_wickets: data.teamB_wickets ?? pScore.teamB_wickets,
+            overs: data.overs ?? pScore.overs,
+            wickets: data.wickets ?? pScore.wickets,
+            thisOver: Array.isArray(data.thisOver) && data.thisOver.length > 0 ? data.thisOver : pScore.thisOver,
+            lastBall: data.lastBall ?? pScore.lastBall,
+            lastBallEvent: data.event ?? pScore.lastBallEvent,
+            lastBallKey: data.ballKey ?? pScore.lastBallKey,
+            lastBallSpeakText: data.speakText ?? pScore.lastBallSpeakText,
+            lastBallAudioClip: data.audioClip ?? pScore.lastBallAudioClip,
+            innings: data.innings ?? pScore.innings,
+            lastUpdated: new Date(),
+          },
+        };
+      });
     };
 
     const handleMatchUpdate = (data) => {
@@ -757,6 +838,7 @@ export default function MatchDetail({ matchId, onSelectOutcome }) {
     socket.on('even_odd_market_update', handleEvenOddUpdate);
     socket.on('tied_match_market_update', handleTiedMatchUpdate);
     socket.on('live_score_update', handleLiveScore);
+    socket.on('ball_event_update', handleBallEventUpdate);
     socket.on('match_updated', handleMatchUpdate);
     socket.on('match_settled', handleMatchSettled);
     socket.on('match_result', handleMatchSettled);
@@ -779,6 +861,7 @@ export default function MatchDetail({ matchId, onSelectOutcome }) {
       socket.off('even_odd_market_update', handleEvenOddUpdate);
       socket.off('tied_match_market_update', handleTiedMatchUpdate);
       socket.off('live_score_update', handleLiveScore);
+      socket.off('ball_event_update', handleBallEventUpdate);
       socket.off('match_updated', handleMatchUpdate);
       socket.off('match_settled', handleMatchSettled);
       socket.off('match_result', handleMatchSettled);
@@ -1122,6 +1205,94 @@ export default function MatchDetail({ matchId, onSelectOutcome }) {
     return () => clearInterval(id);
   }, [actualMatch?.score?.lastUpdated]);
 
+  // ── Ball-by-Ball Event Classification & Audible Voice Commentary ───────────
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const apiBase = getApiUrl();
+    preloadCommentaryAudio(apiBase);
+    const unlock = () => unlockBallAudio(apiBase);
+    window.addEventListener("pointerdown", unlock, { passive: true, once: true });
+    window.addEventListener("keydown", unlock, { passive: true, once: true });
+    window.addEventListener("touchstart", unlock, { passive: true, once: true });
+    return () => {
+      window.removeEventListener("pointerdown", unlock);
+      window.removeEventListener("keydown", unlock);
+      window.removeEventListener("touchstart", unlock);
+    };
+  }, []);
+
+  useEffect(() => {
+    lastSpokenBallKeyRef.current = null;
+    prevScoreSnapRef.current = null;
+    resetMatchCommentaryState(matchId);
+  }, [matchId]);
+
+  const liveBallDisplay = useMemo(
+    () => resolveBallDisplay(actualMatch, prevScoreSnapRef.current),
+    [actualMatch]
+  );
+
+  useEffect(() => {
+    if (!actualMatch?.score) return;
+    const sc = actualMatch.score;
+    const isTeamB = sc.battingTeam === "teamB" || (Number(sc.target) > 0 && !sc.battingTeam);
+    const runsStr = isTeamB ? sc.teamB_runs : sc.teamA_runs;
+    const curRuns = parseInt(String(runsStr || "0").split(/[\/&]/).pop().trim(), 10) || 0;
+    const curWkts = Number(isTeamB ? (sc.teamB_wickets ?? sc.wickets ?? 0) : (sc.teamA_wickets ?? sc.wickets ?? 0)) || 0;
+    prevScoreSnapRef.current = {
+      runs: curRuns,
+      wickets: curWkts,
+      overs: String(sc.overs || "0"),
+      innings: Number(sc.innings) || 1,
+    };
+  }, [
+    actualMatch?.score?.teamA_runs,
+    actualMatch?.score?.teamB_runs,
+    actualMatch?.score?.wickets,
+    actualMatch?.score?.overs,
+    actualMatch?.score?.innings,
+    actualMatch?.score?.battingTeam,
+  ]);
+
+  useEffect(() => {
+    if (!matchId || !liveBallDisplay.ballKey || !liveBallDisplay.speakText) return;
+    const isNewDelivery = consumeBallCommentaryEvent(matchId, liveBallDisplay);
+    if (!isNewDelivery) return;
+    lastSpokenBallKeyRef.current = liveBallDisplay.ballKey;
+    setBallEventFlash(true);
+    const t = setTimeout(() => setBallEventFlash(false), 750);
+    if (soundEnabled) {
+      speakBallCommentary(liveBallDisplay.speakText, liveBallDisplay.tone, {
+        audioClip: liveBallDisplay.audioClip,
+        apiBaseUrl: getApiUrl(),
+      });
+    }
+    return () => clearTimeout(t);
+  }, [matchId, liveBallDisplay, soundEnabled]);
+
+  const handleToggleCommentarySound = useCallback(() => {
+    const apiBase = getApiUrl();
+    unlockBallAudio(apiBase);
+    setSoundEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("bpx_ball_voice_enabled", String(next));
+      } catch {}
+      if (next) {
+        const msg = liveBallDisplay.speakText || "Commentary on";
+        speakBallCommentary(msg, liveBallDisplay.tone || "runs", {
+          audioClip: liveBallDisplay.audioClip || "commentary-on",
+          apiBaseUrl: apiBase,
+        });
+      } else if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {}
+      }
+      return next;
+    });
+  }, [liveBallDisplay.speakText, liveBallDisplay.tone]);
+
   const handleDeclareTossWinner = async (winner) => {
     if (!window.confirm(`Declare "${winner}" as Toss Winner? This will immediately settle all toss bets.`)) return;
     try {
@@ -1375,10 +1546,9 @@ export default function MatchDetail({ matchId, onSelectOutcome }) {
           const remBalls = sc.remBalls || 0;
           const rawThisOver = Array.isArray(sc.thisOver) && sc.thisOver.length > 0 ? sc.thisOver : [];
           const thisOverList = rawThisOver
-            .map(b => String(b ?? '').trim().replace(/^(\d+)B$/i, '$1'))
+            .map(b => String(b ?? '').trim().replace(/^([46])B$/i, '$1'))
             .filter(Boolean)
             .slice(-6);
-          const thisOverStr = thisOverList.join(' ');
           const tossBannerText = formatTossBannerText(
             actualMatch?.tossWinner ?? sc?.tossWinner,
             actualMatch?.tossDecision ?? sc?.tossDecision
@@ -1406,8 +1576,43 @@ export default function MatchDetail({ matchId, onSelectOutcome }) {
                       {tossBannerText}
                     </div>
                   )}
-                  <div className="text-[10px] font-semibold text-gray-300 flex items-center gap-3 flex-wrap">
-                    <span>This Over :{thisOverStr ? <span className="font-mono text-white font-bold ml-1">{thisOverStr}</span> : <span className="font-mono text-gray-400 font-bold ml-1">-</span>}</span>
+                  <div className="text-[10px] font-semibold text-gray-300 flex items-center gap-2 sm:gap-3 flex-wrap">
+                    <div className="flex items-center gap-1 flex-wrap">
+                      <span>This Over :</span>
+                      {thisOverList.length > 0 ? (
+                        <div className="inline-flex items-center gap-1 ml-0.5">
+                          {thisOverList.map((ball, bIdx) => {
+                            const isLatest = bIdx === thisOverList.length - 1;
+                            const upper = String(ball).toUpperCase();
+                            const isW = upper === 'W' || upper.endsWith('+W');
+                            const isFour = upper === '4';
+                            const isSix = upper === '6';
+                            const isExtra = upper.includes('WD') || upper.includes('NB') || upper.includes('LB') || /^(\d+)?B$/.test(upper);
+                            const chipCls = isW
+                              ? 'bg-red-600 text-white'
+                              : isSix
+                                ? 'bg-amber-400 text-gray-950'
+                                : isFour
+                                  ? 'bg-sky-400 text-gray-950'
+                                  : isExtra
+                                    ? 'bg-amber-600 text-white'
+                                    : (upper === '0' || upper === '•')
+                                      ? 'bg-white/15 text-gray-200'
+                                      : 'bg-emerald-500/30 text-white';
+                            return (
+                              <span
+                                key={`${bIdx}-${ball}`}
+                                className={`min-w-[18px] h-[18px] px-1 inline-flex items-center justify-center rounded-full font-mono text-[10px] font-black transition-all ${chipCls} ${isLatest ? 'ring-1.5 ring-[#00e676] scale-105' : ''}`}
+                              >
+                                {ball}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <span className="font-mono text-gray-400 font-bold ml-1">-</span>
+                      )}
+                    </div>
                     {Number(remBalls) > 0 && Number(remRuns) > 0 && (
                       <span className="text-emerald-300 font-bold">{remRuns} of {remBalls} balls</span>
                     )}
@@ -1416,9 +1621,22 @@ export default function MatchDetail({ matchId, onSelectOutcome }) {
                     )}
                   </div>
                 </div>
-                <div className="flex items-center gap-2 text-xs font-black uppercase text-[#00e676]">
-                  <span className="tracking-widest">SINGLE</span>
-                  <Volume2 size={16} className="text-[#00e676]" />
+                <div className="flex items-center gap-2 text-xs font-black uppercase">
+                  <span
+                    className={`tracking-widest transition-transform duration-200 ${getBallEventToneClass(liveBallDisplay.tone)} ${ballEventFlash ? "scale-110 brightness-125" : ""}`}
+                    title={actualMatch?.score?.lastBall || liveBallDisplay.label}
+                  >
+                    {liveBallDisplay.label}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleToggleCommentarySound}
+                    className={`p-1 rounded transition-colors cursor-pointer ${soundEnabled ? "text-[#00e676] hover:bg-white/10" : "text-gray-400 hover:bg-white/10 hover:text-white"}`}
+                    title={soundEnabled ? "Ball commentary ON (Click to mute)" : "Ball commentary OFF (Click to unmute)"}
+                    aria-label={soundEnabled ? "Mute ball commentary" : "Unmute ball commentary"}
+                  >
+                    {soundEnabled ? <Volume2 size={16} /> : <VolumeX size={16} />}
+                  </button>
                 </div>
               </div>
             </div>
